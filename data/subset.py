@@ -2,8 +2,9 @@
 
 Rule, per category: keep an image if it has 3-15 instances of that category and
 none of them is iscrowd=1; then draw a fixed-seed random sample. Each entry
-also fixes the positive box exemplar (the largest GT instance), so every
-experiment prompts with the same box and the evaluation can exclude it.
+also fixes the positive box exemplars (the 3 largest GT instances, largest
+first), so every experiment prompts with the same boxes and the evaluation can
+exclude them. `prompt_ann_id` / `prompt_box_xyxy` repeat the first one.
 
 Usage (repo root, after sourcing env.sh):
     python data/subset.py --out $GROUPH/data/subset_ids.json
@@ -17,6 +18,8 @@ from pathlib import Path
 from pycocotools.coco import COCO
 
 DEFAULT_CATEGORIES = ["sheep", "car", "person"]
+# Box exemplars stored per entry, largest GT first; experiments use the first k.
+MAX_EXEMPLARS = 3
 
 
 def eligible_images(coco, cat_id, min_inst, max_inst):
@@ -41,16 +44,18 @@ def build_subset(coco, categories, per_category, seed, min_inst=3, max_inst=15):
         chosen = sorted(random.Random(f"{seed}-{name}").sample(candidates, per_category))
         for img_id in chosen:
             anns = coco.loadAnns(coco.getAnnIds(imgIds=img_id, catIds=[cat_id], iscrowd=False))
-            exemplar = max(anns, key=lambda a: a["area"])
-            x, y, w, h = exemplar["bbox"]
+            ranked = sorted(anns, key=lambda a: -a["area"])[:MAX_EXEMPLARS]
+            boxes = [[x, y, x + w, y + h] for x, y, w, h in (a["bbox"] for a in ranked)]
             entries.append({
                 "image_id": img_id,
                 "file_name": coco.loadImgs(img_id)[0]["file_name"],
                 "category": name,
                 "category_id": cat_id,
                 "n_gt": len(anns),
-                "prompt_ann_id": exemplar["id"],
-                "prompt_box_xyxy": [x, y, x + w, y + h],
+                "prompt_ann_id": ranked[0]["id"],
+                "prompt_box_xyxy": boxes[0],
+                "exemplar_ann_ids": [a["id"] for a in ranked],
+                "exemplar_boxes_xyxy": boxes,
             })
     return entries
 
@@ -71,7 +76,7 @@ def main():
     subset = {
         "annotations": "instances_val2017.json",
         "rule": {"min_instances": 3, "max_instances": 15, "exclude_iscrowd_images": True,
-                 "exemplar": "largest GT instance by area"},
+                 "exemplars": "up to 3 largest GT instances by area, largest first"},
         "categories": args.categories,
         "per_category": args.per_category,
         "seed": args.seed,

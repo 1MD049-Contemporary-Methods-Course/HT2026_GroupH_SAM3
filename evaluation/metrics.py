@@ -1,7 +1,7 @@
 """Match SAM3 instance predictions to COCO GT masks and compute metrics.
 
 Prediction file (written by infer/, one JSON list for a whole run):
-    [{"image_id": 5992, "category": "sheep", "prompt_type": "text" | "text+box",
+    [{"image_id": 5992, "category": "sheep", "prompt_type": "text+1box",
       "instances": [{"score": 0.93, "bbox_xyxy": [x1, y1, x2, y2],
                      "rle": {"size": [h, w], "counts": "..."}}]}, ...]
 Encode masks with `encode_mask` below. Save every instance above a low score
@@ -10,10 +10,15 @@ Encode masks with `encode_mask` below. Save every instance above a low score
 Matching: one-to-one Hungarian assignment on mask IoU; a pair counts as a true
 positive if IoU >= iou_thr. Crowd annotations are ignored (the subset has none).
 
-Prompt exclusion: the exemplar box makes one GT instance easy to find. With
-`exclude` (from `prompt_ann_map(subset)`), that GT is dropped from the counts,
-and so is the prediction matched to it, if any. Use the same `exclude` for both
-prompt types so the columns stay comparable.
+Prompt exclusion: an exemplar box makes its GT instance easy to find. With
+`exclude` (from `prompt_ann_map(subset, n_boxes)`), the exemplar GTs are dropped
+from the counts, and so are the predictions matched to them, if any. Use the
+same `exclude` for both prompt types so the columns stay comparable.
+
+Synthetic occlusion (records with an "occlusion" field, see infer/occlude.py):
+gt_mode="visible" (default) subtracts the occluder from every GT mask and drops
+GTs left empty; gt_mode="full" keeps the original masks. The occluded target is
+never an exemplar, so exclusion does not touch it.
 
 Usage:
     python -m evaluation.metrics --preds run/preds.json --out run/metrics.json \
@@ -37,47 +42,81 @@ def encode_mask(mask):
     return rle
 
 
-def prompt_ann_map(subset):
-    """{(image_id, category): prompt_ann_id} from a loaded subset_ids.json."""
-    return {(e["image_id"], e["category"]): e["prompt_ann_id"] for e in subset["entries"]}
+def prompt_ann_map(subset, n_boxes=1):
+    """{(image_id, category): [ann ids of the first n_boxes exemplars]} from subset_ids.json."""
+    return {(e["image_id"], e["category"]): e["exemplar_ann_ids"][:n_boxes] for e in subset["entries"]}
 
 
-def match_record(pred_rles, gt_rles, iou_thr):
-    """Return [(pred_idx, gt_idx, iou)] for matched pairs with iou >= iou_thr."""
+def iou_matrix(pred_rles, gt_rles):
+    """(P, G) mask IoU matrix; shape (P, 0) or (0, G) if either side is empty."""
     if not pred_rles or not gt_rles:
+        return np.zeros((len(pred_rles), len(gt_rles)))
+    return np.asarray(mask_utils.iou(pred_rles, gt_rles, [0] * len(gt_rles)))
+
+
+def match_iou(iou, iou_thr):
+    """Return [(pred_idx, gt_idx, iou)] for Hungarian-matched pairs with iou >= iou_thr."""
+    if iou.size == 0:
         return []
-    iou = np.asarray(mask_utils.iou(pred_rles, gt_rles, [0] * len(gt_rles)))
     rows, cols = linear_sum_assignment(-iou)
     return [(r, c, float(iou[r, c])) for r, c in zip(rows, cols) if iou[r, c] >= iou_thr]
 
 
-def evaluate_record(record, coco, iou_thr=0.5, score_thr=0.0, exclude=None):
+def match_record(pred_rles, gt_rles, iou_thr):
+    return match_iou(iou_matrix(pred_rles, gt_rles), iou_thr)
+
+
+def visible_gt(anns, gt_rles, region):
+    """Subtract the occluder rectangle from every GT mask; drop GTs left empty."""
+    x1, y1, x2, y2 = region
+    kept_anns, kept_rles = [], []
+    for ann, rle in zip(anns, gt_rles):
+        m = mask_utils.decode(rle)
+        m[y1:y2, x1:x2] = 0
+        if m.any():
+            kept_anns.append(ann)
+            kept_rles.append(mask_utils.encode(np.asfortranarray(m)))
+    return kept_anns, kept_rles
+
+
+def evaluate_record(record, coco, iou_thr=0.5, score_thr=0.0, exclude=None, gt_mode="visible"):
     cat_id = coco.getCatIds(catNms=[record["category"]])[0]
     anns = coco.loadAnns(coco.getAnnIds(imgIds=record["image_id"], catIds=[cat_id], iscrowd=False))
     gt_rles = [coco.annToRLE(a) for a in anns]
+    occlusion = record.get("occlusion")
+    if occlusion and gt_mode == "visible":
+        anns, gt_rles = visible_gt(anns, gt_rles, occlusion["region_xyxy"])
     preds = [p for p in record["instances"] if p["score"] >= score_thr]
-    matches = match_record([p["rle"] for p in preds], gt_rles, iou_thr)
+    iou = iou_matrix([p["rle"] for p in preds], gt_rles)
+    matches = match_iou(iou, iou_thr)
+    occluded = {}
+    if occlusion:
+        g = next(i for i, a in enumerate(anns) if a["id"] == occlusion["ann_id"])
+        occluded = {"occluded_ann_id": occlusion["ann_id"],
+                    "occluded_matched": any(m[1] == g for m in matches),
+                    "occluded_best_iou": float(iou[:, g].max()) if len(preds) else 0.0}
 
     n_gt, n_pred = len(anns), len(preds)
-    excluded_ann = None
+    excluded = []
     if exclude is not None:
-        excluded_ann = exclude[(record["image_id"], record["category"])]
-        g0 = next(i for i, a in enumerate(anns) if a["id"] == excluded_ann)
-        n_gt -= 1
-        if any(g == g0 for _, g, _ in matches):
-            n_pred -= 1
-            matches = [m for m in matches if m[1] != g0]
+        excluded = exclude[(record["image_id"], record["category"])]
+        index = {a["id"]: i for i, a in enumerate(anns)}
+        drop = {index[ann_id] for ann_id in excluded if ann_id in index}  # fully occluded GTs are gone
+        n_gt -= len(drop)
+        n_pred -= sum(1 for _, g, _ in matches if g in drop)
+        matches = [m for m in matches if m[1] not in drop]
 
     return {
         "image_id": record["image_id"],
         "category": record["category"],
         "prompt_type": record["prompt_type"],
-        "excluded_ann_id": excluded_ann,
+        "excluded_ann_ids": excluded,
         "n_gt": n_gt,
         "n_pred": n_pred,
         "tp": len(matches),
         "matched_ious": [m[2] for m in matches],
         "count_error": n_pred - n_gt,
+        **occluded,
     }
 
 
@@ -104,22 +143,34 @@ def summarize(rows):
         "count_error_mean": float(errors.mean()),
         "count_mae": float(np.abs(errors).mean()),
         "count_exact_rate": float((errors == 0).mean()),
-    }
+    } | _occlusion_summary(rows)
 
 
-def evaluate(preds, coco, iou_thr=0.5, score_thr=0.0, exclude=None):
+def _occlusion_summary(rows):
+    occ = [r for r in rows if "occluded_ann_id" in r]
+    if not occ:
+        return {}
+    return {"n_occluded": len(occ),
+            "occluded_recall": float(np.mean([r["occluded_matched"] for r in occ])),
+            "occluded_mean_best_iou": float(np.mean([r["occluded_best_iou"] for r in occ]))}
+
+
+def evaluate(preds, coco, iou_thr=0.5, score_thr=0.0, exclude=None, gt_mode="visible"):
     """Return {"per_image": [...], "summary": {"<category>|<prompt_type>": {...}}}.
 
     Summary keys include "all|<prompt_type>" pooled over categories. P/R/F1 are
     micro-averaged over instances; matched_miou averages IoU of true positives.
+    Occluded runs add occluded_recall (target GT matched) and
+    occluded_mean_best_iou (best IoU of any prediction with the target GT).
     """
-    rows = [evaluate_record(r, coco, iou_thr, score_thr, exclude) for r in preds]
+    rows = [evaluate_record(r, coco, iou_thr, score_thr, exclude, gt_mode) for r in preds]
     groups = defaultdict(list)
     for r in rows:
         groups[f"{r['category']}|{r['prompt_type']}"].append(r)
         groups[f"all|{r['prompt_type']}"].append(r)
     return {
-        "settings": {"iou_thr": iou_thr, "score_thr": score_thr, "exclude_prompt": exclude is not None},
+        "settings": {"iou_thr": iou_thr, "score_thr": score_thr, "exclude_prompt": exclude is not None,
+                     "gt_mode": gt_mode},
         "per_image": rows,
         "summary": {k: summarize(v) for k, v in sorted(groups.items())},
     }
@@ -129,8 +180,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--preds", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--subset", default=None, help="subset_ids.json; if given, exclude the exemplar GT")
+    ap.add_argument("--subset", default=None, help="subset_ids.json; if given, exclude the exemplar GTs")
+    ap.add_argument("--n-boxes", type=int, default=1, help="number of exemplars to exclude (with --subset)")
     ap.add_argument("--iou-thr", type=float, default=0.5)
+    ap.add_argument("--gt-mode", choices=["visible", "full"], default="visible")
     ap.add_argument("--score-thr", type=float, default=0.5)
     ap.add_argument("--annotations", default=None,
                     help="instances JSON (default: $COCO_ROOT/annotations/instances_val2017.json)")
@@ -143,8 +196,8 @@ def main():
     exclude = None
     if args.subset:
         with open(args.subset) as f:
-            exclude = prompt_ann_map(json.load(f))
-    result = evaluate(preds, coco, args.iou_thr, args.score_thr, exclude)
+            exclude = prompt_ann_map(json.load(f), args.n_boxes)
+    result = evaluate(preds, coco, args.iou_thr, args.score_thr, exclude, args.gt_mode)
     with open(args.out, "w") as f:
         json.dump(result, f, indent=1)
     for key, s in result["summary"].items():
