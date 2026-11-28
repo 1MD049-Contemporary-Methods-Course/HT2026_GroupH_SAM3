@@ -27,10 +27,10 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 from PIL import Image
 from pycocotools.coco import COCO
-import numpy as np
 from transformers import Sam3Model, Sam3Processor
 from transformers.utils import logging as hf_logging
 
@@ -41,7 +41,7 @@ from infer.prompts import build_prompt, prompt_text, to_record
 N_EXAMPLES = 6
 
 
-def parse_args():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--subset", default=os.path.join(os.environ.get("GROUPH", ""), "data/subset_ids.json"))
@@ -54,10 +54,13 @@ def parse_args():
     ap.add_argument("--min-score", type=float, default=0.1, help="lowest score saved to preds.json")
     ap.add_argument("--mask-threshold", type=float, default=0.5)
     ap.add_argument("--occlude", choices=KINDS, default=None, help="occlude one GT instance per image")
-    ap.add_argument("--occlude-ratio", type=float, default=0.5, help="fraction of the target box width, in (0, 1)")
-    ap.add_argument("--occlude-seed", type=int, default=0)
-    args = ap.parse_args()
-    if not 0 < args.occlude_ratio < 1:
+    ap.add_argument("--occlude-ratio", type=float, default=0.5,
+                    help="fraction of the target box width, in (0, 1); ignored (0) for --occlude none")
+    ap.add_argument("--occlude-seed", type=int, default=0, help="picks the target instance (and noise)")
+    args = ap.parse_args(argv)
+    if args.occlude == "none":
+        args.occlude_ratio = 0.0  # baseline: same target recorded, no pixels changed
+    elif not 0 < args.occlude_ratio < 1:
         ap.error("--occlude-ratio must be in (0, 1); 1 would hide the whole target")
     return args
 
@@ -70,8 +73,19 @@ def select_entries(subset, categories, limit):
     return [e for entries in by_cat.values() for e in entries[:limit]]
 
 
-def main():
-    args = parse_args()
+def load_context():
+    """Model, processor and COCO index, loaded once per job and shared by all runs."""
+    hf_logging.disable_progress_bar()
+    print("GPU:", torch.cuda.get_device_name(0), flush=True)
+    coco_root = Path(os.environ["COCO_ROOT"])
+    return {"model": Sam3Model.from_pretrained(os.environ["SAM3_WEIGHTS"]).to("cuda").eval(),
+            "processor": Sam3Processor.from_pretrained(os.environ["SAM3_WEIGHTS"]),
+            "coco_root": coco_root,
+            "coco": COCO(str(coco_root / "annotations/instances_val2017.json"))}
+
+
+def run(args, ctx):
+    """Inference and evaluation for one setting; metrics.json is written last."""
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     subset = json.loads(Path(args.subset).read_text())
@@ -82,13 +96,7 @@ def main():
     config = vars(args) | {"n_entries": len(entries), "slurm_job_id": os.environ.get("SLURM_JOB_ID")}
     (run_dir / "config.json").write_text(json.dumps(config, indent=1))
 
-    hf_logging.disable_progress_bar()
-    device = "cuda"
-    print("GPU:", torch.cuda.get_device_name(0), flush=True)
-    model = Sam3Model.from_pretrained(os.environ["SAM3_WEIGHTS"]).to(device).eval()
-    processor = Sam3Processor.from_pretrained(os.environ["SAM3_WEIGHTS"])
-    coco_root = Path(os.environ["COCO_ROOT"])
-    coco = COCO(str(coco_root / "annotations/instances_val2017.json"))
+    model, processor, coco, coco_root = ctx["model"], ctx["processor"], ctx["coco"], ctx["coco_root"]
     if args.occlude:
         (run_dir / "examples").mkdir(exist_ok=True)
 
@@ -109,7 +117,7 @@ def main():
                          "kind": args.occlude, "ratio": args.occlude_ratio}
             if i < N_EXAMPLES:
                 image.save(run_dir / "examples" / f"{entry['category']}_{entry['image_id']}.jpg")
-        inputs = processor(images=image, return_tensors="pt", **prompt["kwargs"]).to(device)
+        inputs = processor(images=image, return_tensors="pt", **prompt["kwargs"]).to("cuda")
         with torch.no_grad():
             outputs = model(**inputs)
         result = processor.post_process_instance_segmentation(
@@ -125,9 +133,10 @@ def main():
     (run_dir / "preds.json").write_text(json.dumps(records))
 
     k = max(args.n_pos, 1)
-    settings = [("metrics.json", None, "visible"), (f"metrics_excl{k}.json", prompt_ann_map(subset, k), "visible")]
+    settings = [(f"metrics_excl{k}.json", prompt_ann_map(subset, k), "visible")]
     if args.occlude:
         settings.append((f"metrics_excl{k}_fullgt.json", prompt_ann_map(subset, k), "full"))
+    settings.append(("metrics.json", None, "visible"))
     for name, exclude, gt_mode in settings:
         result = evaluate(records, coco, iou_thr=0.5, score_thr=0.5, exclude=exclude, gt_mode=gt_mode)
         (run_dir / name).write_text(json.dumps(result, indent=1))
@@ -136,6 +145,10 @@ def main():
             occ = f" occR={s['occluded_recall']:.3f}" if "occluded_recall" in s else ""
             print(f"{key:24s} P={s['precision']:.3f} R={s['recall']:.3f} F1={s['f1']:.3f} "
                   f"mIoU={s['matched_miou']:.3f} countMAE={s['count_mae']:.2f}{occ}")
+
+
+def main():
+    run(parse_args(), load_context())
 
 
 if __name__ == "__main__":

@@ -86,15 +86,21 @@ def evaluate_record(record, coco, iou_thr=0.5, score_thr=0.0, exclude=None, gt_m
     occlusion = record.get("occlusion")
     if occlusion and gt_mode == "visible":
         anns, gt_rles = visible_gt(anns, gt_rles, occlusion["region_xyxy"])
-    preds = [p for p in record["instances"] if p["score"] >= score_thr]
+    kept = [i for i, p in enumerate(record["instances"]) if p["score"] >= score_thr]
+    preds = [record["instances"][i] for i in kept]
     iou = iou_matrix([p["rle"] for p in preds], gt_rles)
     matches = match_iou(iou, iou_thr)
+    # [ann_id, index into record["instances"], iou] for every match, before exclusion.
+    gt_matches = [[anns[g]["id"], kept[p], v] for p, g, v in matches]
     occluded = {}
     if occlusion:
-        g = next(i for i, a in enumerate(anns) if a["id"] == occlusion["ann_id"])
+        # The visible part of the target can be empty at high ratios (mask inside the
+        # occluded part of its box); such targets are flagged and left out of the recall.
+        g = next((i for i, a in enumerate(anns) if a["id"] == occlusion["ann_id"]), None)
         occluded = {"occluded_ann_id": occlusion["ann_id"],
-                    "occluded_matched": any(m[1] == g for m in matches),
-                    "occluded_best_iou": float(iou[:, g].max()) if len(preds) else 0.0}
+                    "occluded_hidden": g is None,
+                    "occluded_matched": g is not None and any(m[1] == g for m in matches),
+                    "occluded_best_iou": float(iou[:, g].max()) if g is not None and len(preds) else 0.0}
 
     n_gt, n_pred = len(anns), len(preds)
     excluded = []
@@ -116,6 +122,7 @@ def evaluate_record(record, coco, iou_thr=0.5, score_thr=0.0, exclude=None, gt_m
         "tp": len(matches),
         "matched_ious": [m[2] for m in matches],
         "count_error": n_pred - n_gt,
+        "gt_matches": gt_matches,
         **occluded,
     }
 
@@ -147,12 +154,14 @@ def summarize(rows):
 
 
 def _occlusion_summary(rows):
-    occ = [r for r in rows if "occluded_ann_id" in r]
-    if not occ:
+    flagged = [r for r in rows if "occluded_ann_id" in r]
+    if not flagged:
         return {}
+    occ = [r for r in flagged if not r["occluded_hidden"]]
     return {"n_occluded": len(occ),
-            "occluded_recall": float(np.mean([r["occluded_matched"] for r in occ])),
-            "occluded_mean_best_iou": float(np.mean([r["occluded_best_iou"] for r in occ]))}
+            "n_occluded_hidden": len(flagged) - len(occ),
+            "occluded_recall": float(np.mean([r["occluded_matched"] for r in occ])) if occ else 0.0,
+            "occluded_mean_best_iou": float(np.mean([r["occluded_best_iou"] for r in occ])) if occ else 0.0}
 
 
 def evaluate(preds, coco, iou_thr=0.5, score_thr=0.0, exclude=None, gt_mode="visible"):

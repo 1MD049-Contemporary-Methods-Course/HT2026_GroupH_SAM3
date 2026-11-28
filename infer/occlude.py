@@ -13,7 +13,8 @@ import random
 import numpy as np
 from PIL import Image, ImageFilter
 
-KINDS = ("black", "noise", "mosaic", "blur")
+# "none" changes no pixels: the baseline run that records the same target, unoccluded.
+KINDS = ("black", "noise", "mosaic", "blur", "none")
 
 
 def choose_target(entry, anns, seed):
@@ -27,7 +28,7 @@ def occluder_region(bbox_xywh, ratio, image_size):
     x, y, w, h = bbox_xywh
     height, width = image_size
     x1, y1 = math.floor(x), math.floor(y)
-    return [x1, y1, min(width, round(x + w * ratio)), min(height, round(y + h))]
+    return [x1, y1, min(width, x1 + round(w * ratio)), min(height, y1 + round(h))]
 
 
 def apply_occlusion(image, region, kind, seed=0, block=16, blur_radius=8):
@@ -35,7 +36,9 @@ def apply_occlusion(image, region, kind, seed=0, block=16, blur_radius=8):
     x1, y1, x2, y2 = region
     out = image.copy()
     patch = out[y1:y2, x1:x2]
-    if kind == "black":
+    if kind == "none":
+        pass
+    elif kind == "black":
         patch[:] = 0
     elif kind == "noise":
         patch[:] = np.random.default_rng(seed).integers(0, 256, size=patch.shape, dtype=np.uint8)
