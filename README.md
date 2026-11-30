@@ -14,7 +14,7 @@ Zero-shot evaluation of Meta's SAM3 on COCO val2017 subsets: text-only prompts v
 | `analysis/` | Offline analysis of the sweeps (`prompt_table.py`, `consistency.py`, `plot_occlusion.py`, `analysis.sbatch`) |
 | `results/` | Result tables and figures of the formal experiments |
 
-Shared code above; each person's experiment scripts and analysis go in their own folder or branch. [HANDOFF.md](HANDOFF.md) ([中文](HANDOFF.zh.md)) summarises what has been run, the results and the open directions.
+Shared code above; each person's experiment scripts and analysis go in their own folder or branch. [HANDOFF.md](HANDOFF.md) ([中文](HANDOFF.zh.md)) summarises what has been run, the results and the open directions. [REUSE.zh.md](REUSE.zh.md) (Chinese) explains how to reuse the shared weights, data, subsets, code and finished runs on Pelle.
 
 ## Environment (Pelle)
 
